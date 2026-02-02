@@ -11,6 +11,9 @@ import base64 from 'react-native-base64'
 import { qsonToADIF } from '../../../../tools/qsonToADIF'
 import { qsonToCabrillo } from '../../../../tools/qsonToCabrillo'
 import { filterQSOsWithSectionRefs } from '../../../../tools/qsonTools'
+import { dataExportOptions } from './dataExportOptions'
+import { loadQSOs } from '../../../qsos'
+import { selectOperationCallInfo } from '../../operationsSlice'
 
 const DEBUG = false
 
@@ -65,6 +68,40 @@ export const generateExportsForOptions = (uuid, exports, options = {}) => async 
     }
   }
   if (DEBUG) console.log('-- final results', [...results])
+  return results
+}
+
+export const generateExportsForAllOperations = ({ operationIds, exportType = 'full-adif', format = 'adif', options = {} } = {}) => async (dispatch, getState) => {
+  const results = []
+
+  const state = getState()
+  const ids = operationIds ?? Object.keys(state?.operations?.info ?? {})
+
+  for (const uuid of ids) {
+    const operation = getState()?.operations?.info?.[uuid]
+    if (!operation || operation.deleted) continue
+
+    await dispatch(loadQSOs(uuid))
+
+    const latestState = getState()
+    const qsos = latestState?.qsos?.qsos?.[uuid] ?? []
+    if (!qsos || qsos.length === 0) continue
+
+    const ourInfo = selectOperationCallInfo(latestState, uuid)
+    const exportOptions = dataExportOptions({ operation, qsos, settings: latestState.settings, ourInfo })
+
+    let optionsForOperation = exportOptions.filter(option => option.format === format && (!exportType || option.exportType === exportType))
+    if (optionsForOperation.length === 0 && format) {
+      optionsForOperation = exportOptions.filter(option => option.format === format)
+    }
+    if (optionsForOperation.length === 0) continue
+
+    const exportResults = await dispatch(generateExportsForOptions(uuid, optionsForOperation, { dataURI: false, ...options }))
+    exportResults.forEach(result => {
+      results.push({ ...result, operationId: uuid, operation })
+    })
+  }
+
   return results
 }
 

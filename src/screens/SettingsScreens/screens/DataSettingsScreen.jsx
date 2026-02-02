@@ -11,6 +11,8 @@ import { Text } from 'react-native-paper'
 import { Alert, ScrollView, View } from 'react-native'
 import { pick, keepLocalCopy } from '@react-native-documents/picker'
 import RNFetchBlob from 'react-native-blob-util'
+import Share from 'react-native-share'
+import { zip } from 'react-native-zip-archive'
 import { fmtNumber } from '@ham2k/lib-format-tools'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useTranslation } from 'react-i18next'
@@ -21,7 +23,7 @@ import { useThemedStyles } from '../../../styles/tools/useThemedStyles'
 import { getDataFileDefinitions, selectAllDataFileInfos } from '../../../store/dataFiles'
 import { fetchDataFile } from '../../../store/dataFiles/actions/dataFileFS'
 import { selectSettings } from '../../../store/settings'
-import { countHistoricalRecords, deleteHistoricalRecords, importHistoricalADIF } from '../../../store/operations'
+import { countHistoricalRecords, deleteHistoricalRecords, generateExportsForAllOperations, importHistoricalADIF, selectOperationIds } from '../../../store/operations'
 import { fmtDateTimeNiceZulu, fmtDateTimeRelative } from '../../../tools/timeFormats'
 import { findHooks } from '../../../extensions/registry'
 import ScreenContainer from '../../components/ScreenContainer'
@@ -132,6 +134,7 @@ export default function DataSettingsScreen ({ navigation, splitView }) {
 
   const dispatch = useDispatch()
   const settings = useSelector(selectSettings)
+  const operationIds = useSelector(selectOperationIds)
 
   const dataFileDefinitions = useMemo(() => getDataFileDefinitions(), [])
   const sortedDataFileDefinitions = useMemo(() => {
@@ -148,6 +151,7 @@ export default function DataSettingsScreen ({ navigation, splitView }) {
   }, [])
 
   const [loadingHistoricalMessage, setLoadingHistoricalMessage] = useState()
+  const [loadingExportAllMessage, setLoadingExportAllMessage] = useState()
   const [historicalCount, setHistoricalCount] = useState()
   const [showClearHistoricalRecordsDialog, setShowClearHistoricalRecordsDialog] = useState(false)
   useEffect(() => {
@@ -205,12 +209,71 @@ export default function DataSettingsScreen ({ navigation, splitView }) {
     setHistoricalCount(await dispatch(countHistoricalRecords()))
   }, [dispatch, t])
 
+  const handleExportAllOperations = useCallback(async () => {
+    if (!operationIds || operationIds.length === 0) {
+      Alert.alert(t('screens.dataSettings.exportAllOperationsNone', 'No operations to export'))
+      return
+    }
+
+    try {
+      setLoadingExportAllMessage(t('screens.dataSettings.exportAllOperationsInProgress', 'Exporting all operations... Please be patient!'))
+
+      const exports = await dispatch(generateExportsForAllOperations({ operationIds }))
+
+      if (!exports || exports.length === 0) {
+        Alert.alert(t('screens.dataSettings.exportAllOperationsEmpty', 'No export files were generated'))
+        return
+      }
+
+      const batchId = Date.now()
+      const exportDir = `${RNFetchBlob.fs.dirs.DocumentDir}/exports`
+      const tempDir = `${exportDir}/all-operations-${batchId}`
+      const zipPath = `${exportDir}/all-operations-${batchId}.zip`
+
+      await RNFetchBlob.fs.mkdir(exportDir)
+      await RNFetchBlob.fs.mkdir(tempDir)
+
+      const usedNames = new Set()
+      for (const item of exports) {
+        if (!item?.path || !item?.fileName) continue
+        const shortId = item.operationId?.slice(0, 8) || 'op'
+        let targetName = item.fileName
+        if (usedNames.has(targetName)) {
+          const dot = targetName.lastIndexOf('.')
+          targetName = dot > 0
+            ? `${targetName.slice(0, dot)}-${shortId}${targetName.slice(dot)}`
+            : `${targetName}-${shortId}`
+        }
+        usedNames.add(targetName)
+
+        const targetPath = `${tempDir}/${targetName}`
+        const data = await RNFetchBlob.fs.readFile(item.path, 'base64')
+        await RNFetchBlob.fs.writeFile(targetPath, data, 'base64')
+      }
+
+      await zip(tempDir, zipPath)
+
+      await Share.open({
+        url: `file://${zipPath}`,
+        type: 'application/zip',
+        showAppsToView: true
+      })
+    } catch (error) {
+      if (!error?.message?.includes('user canceled')) {
+        Alert.alert(t('screens.dataSettings.exportAllOperationsError', 'Error exporting all operations'), error.message)
+        reportError('Error exporting all operations', error)
+      }
+    } finally {
+      setLoadingExportAllMessage()
+    }
+  }, [dispatch, operationIds, t])
+
   return (
     <ScreenContainer>
-      {loadingHistoricalMessage && (
+      {(loadingHistoricalMessage || loadingExportAllMessage) && (
         <H2kDialog visible={true}>
           <H2kDialogContent>
-            <Text variant="bodyMedium" style={{ textAlign: 'center' }}>{loadingHistoricalMessage}</Text>
+            <Text variant="bodyMedium" style={{ textAlign: 'center' }}>{loadingExportAllMessage || loadingHistoricalMessage}</Text>
           </H2kDialogContent>
         </H2kDialog>
       )}
@@ -235,6 +298,12 @@ export default function DataSettingsScreen ({ navigation, splitView }) {
         </H2kListSection>
 
         <H2kListSection title={t('screens.dataSettings.logDataTitle', 'Log Data')}>
+          <H2kListItem
+            title={t('screens.dataSettings.exportAllOperations', 'Export all operations')}
+            description={t('screens.dataSettings.exportAllOperationsDescription', 'Generate ADIF files for each operation and zip them together')}
+            leftIcon={'archive-outline'}
+            onPress={handleExportAllOperations}
+          />
           <H2kListItem
             title={t('screens.dataSettings.importHistoryFromADIF', 'Import History from ADIF')}
             description={historicalCount ? (
